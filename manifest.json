@@ -1,0 +1,7 @@
+{
+  "manifest_version": 1,
+  "id": "equipment-lock/mhgu-recomp",
+  "version": "1.2.5",
+  "name": "装备锁",
+  "description": "锁定武器、防具与护石，防止误售与误用炼金素材。支持在护石炼金和任务鉴定时锁定，默认 L3，可在 Forge 中改键或固定装备位置。"
+}
