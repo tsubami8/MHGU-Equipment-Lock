@@ -112,6 +112,7 @@ enum { BIND_L3, BIND_R3, BIND_KEYBOARD };
 typedef struct {
     uint8_t pin_positions, binding;
     char keyboard[40];
+    uint8_t meld_locked_last;
 } Settings;
 
 static Settings settings;
@@ -157,7 +158,8 @@ static IconBinding *icon_binding(uintptr_t piece, bool create) {
     }
     return create ? (free_slot ? free_slot : &icon_bindings[first]) : 0;
 }
-static const char settings_path[] = "savedata:/equipment_lock_v2.cfg";
+static const char settings_path[] = "savedata:/equipment_lock_v3.cfg";
+static const char v2_settings_path[] = "savedata:/equipment_lock_v2.cfg";
 static const char legacy_settings_path[] = "savedata:/equipment_lock_v1.cfg";
 
 typedef struct { uint32_t key, source; } SortEntry;
@@ -430,7 +432,77 @@ static unsigned equip_menu(uintptr_t ui) {
     return result;
 }
 
+// The box-order and rarity views append to one running count (ui+0x44).
+// Filter before the native nine-row page window, keeping both rarity groups
+// in native order within each pass. The first rarity call only starts the list.
+static void (*original_append_materials)(uintptr_t, unsigned, unsigned, unsigned);
+static void (*original_indexed_materials)(uintptr_t, unsigned);
+enum { MELD_NORMAL, MELD_UNLOCKED, MELD_LOCKED };
+static unsigned material_pass;
+static bool refresh_materials;
+
+static void append_materials(uintptr_t ui, unsigned page, unsigned eligible, unsigned box_order) {
+    if (!ready || !settings.meld_locked_last) {
+        original_append_materials(ui, page, eligible, box_order);
+        return;
+    }
+    material_pass = MELD_UNLOCKED;
+    original_append_materials(ui, page, eligible, box_order);
+    if (box_order || !eligible) {
+        material_pass = MELD_LOCKED;
+        original_append_materials(ui, page, 1, box_order);
+        if (!box_order) original_append_materials(ui, page, 0, 0);
+    }
+    material_pass = MELD_NORMAL;
+}
+
+// The four other views read a sorted array of 8-byte keys with a 16-bit
+// source slot. Only the index is needed while rendering this page.
+static void indexed_materials(uintptr_t ui, unsigned page) {
+    uintptr_t box = box_address();
+    if (!ready || !settings.meld_locked_last || !box) {
+        original_indexed_materials(ui, page);
+        return;
+    }
+    static uint16_t slots[SLOT_COUNT];
+    uintptr_t index = box + 0x3a1cc;
+    unsigned count = 0, unlocked = 0;
+    for (; count < SLOT_COUNT; ++count) {
+        unsigned slot = READ16(index + 8*count);
+        if (slot == NO_SLOT) break;
+        if (record_kind(record_at(box, slot)) != TALISMAN_KIND) {
+            original_indexed_materials(ui, page);
+            return;
+        }
+        slots[count] = slot;
+        if (!slot_locked(box, slot)) ++unlocked;
+    }
+    unsigned front = 0, back = unlocked;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned dest = slot_locked(box, slots[i]) ? back++ : front++;
+        WRITE16(index + 8*dest, slots[i]);
+    }
+    original_indexed_materials(ui, page);
+    for (unsigned i = 0; i < count; ++i) WRITE16(index + 8*i, slots[i]);
+}
+
+static void redraw_materials(uintptr_t ui) {
+    // Same invalidation as native material selection/removal, even on a stationary cursor.
+    WRITE32(ui + 0x16c, READ32(ui + 0x16c) | 0x80u);
+    ((void (*)(uintptr_t))0x8e03f8)(ui);
+    ((void (*)(uintptr_t))0x8e04c0)(ui);
+}
+
+static void refresh_material_page(uintptr_t ui) {
+    ((void (*)(uintptr_t, unsigned, unsigned))0x8e026c)(ui, READ16(ui + 0xd4), 0);
+    redraw_materials(ui);
+}
+
 static unsigned meld_materials(uintptr_t ui) {
+    if (ready && refresh_materials && READ8(ui + 5) == 1) {
+        refresh_material_page(ui);
+        refresh_materials = false;
+    }
     unsigned result = original_meld_materials(ui);
     if (!ready || READ8(ui + 5) != 1) return result;
     uintptr_t box = box_address();
@@ -446,10 +518,13 @@ static unsigned meld_materials(uintptr_t ui) {
                 slot == READ32(ui + 0x4c) || slot == READ32(ui + 0x50)) {
                 sound(SOUND_UNAVAILABLE);
             } else if (toggle_locked(record)) {
+                if (settings.meld_locked_last) {
+                    refresh_material_page(ui);
+                    return result;
+                }
                 bool blocked = record_locked(record) || original_talisman_status(box, 0, slot) == 1;
                 WRITE32(entry, (READ32(entry) & ~8u) | (blocked ? 8u : 0u));
-                ((void (*)(uintptr_t))0x8e03f8)(ui);
-                ((void (*)(uintptr_t))0x8e04c0)(ui);
+                redraw_materials(ui);
             }
         }
     }
@@ -671,6 +746,8 @@ static void bind_charm_rows(uintptr_t widget) {
 
 static uintptr_t observe_gear_definition(uintptr_t tables, uintptr_t record) {
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (caller == 0x8e1018 && material_pass != MELD_NORMAL &&
+        record_locked(record) != (material_pass == MELD_LOCKED)) return 0;
     // These views convert a record to a definition before setting its icon.
     if (ready && caller == 0x7659ac) {
         collection_icon_locked = record_locked(record);
@@ -937,9 +1014,12 @@ static bool read_setting_file(const char *path, void *data, uint32_t length) {
 static void load_settings(void) {
     if (settings_loaded || !forge_fs_mountSaveData()) return;
     settings_loaded = true;
-    if (forge_fs_fileExists(settings_path)) {
-        Settings loaded;
-        bool valid = read_setting_file(settings_path, &loaded, sizeof loaded) &&
+    bool current = forge_fs_fileExists(settings_path);
+    if (current || forge_fs_fileExists(v2_settings_path)) {
+        Settings loaded = {0};
+        bool valid = read_setting_file(current ? settings_path : v2_settings_path, &loaded,
+            current ? sizeof loaded : offsetof(Settings, meld_locked_last)) &&
+            loaded.meld_locked_last <= 1 &&
             loaded.pin_positions <= 1 && loaded.binding <= BIND_KEYBOARD &&
             loaded.keyboard[sizeof loaded.keyboard - 1] == 0 &&
             (loaded.binding != BIND_KEYBOARD || loaded.keyboard[0] != 0);
@@ -1052,6 +1132,12 @@ void forge_onImGuiRender(void) {
             updated.pin_positions = value;
             save_settings(&updated);
         }
+        value = settings.meld_locked_last;
+        if (igCheckbox("锁定的护石排到护石炼金列表最后", &value)) {
+            Settings updated = settings;
+            updated.meld_locked_last = value;
+            if (save_settings(&updated)) refresh_materials = true;
+        }
         if (settings_error) igTextUnformatted("无法读取或保存装备锁设置。", 0);
     }
     igTreePop();
@@ -1073,6 +1159,8 @@ static bool forge_jump(uint32_t entry, uint32_t target) {
 void forge_onInit(void) {
     static const struct { uintptr_t address; uint32_t first, second; } sites[] = {
         {0x918084, 0xe92d4830, 0xe1a05000}, // Equipment box: Change/Sell equipment submenu
+        {0x8e0c44, 0xe92d4ff0, 0xe24dd094}, // Append materials in box or rarity order
+        {0x8e1368, 0xe92d4ff0, 0xe24dd08c}, // Indexed material sort modes
         {0x8ddf38, 0xe92d4ff0, 0xe24dd00c}, // Melding Pot material selection
         {0x8df3e8, 0xe92d47f0, 0xe24dd010}, // Collect appraised charms from the Melding Pot
         {0x75bac0, 0xe92d4070, 0xe1a04003}, // Native notification message lookup
@@ -1128,6 +1216,8 @@ void forge_onInit(void) {
     }
     HOOK(0x85e5bc, bottom_guide, original_bottom_guide);
     HOOK(0x918084, equip_menu, original_equip_menu);
+    HOOK(0x8e0c44, append_materials, original_append_materials);
+    HOOK(0x8e1368, indexed_materials, original_indexed_materials);
     HOOK(0x8ddf38, meld_materials, original_meld_materials);
     HOOK(0x8df3e8, meld_rewards, original_meld_rewards);
     HOOK(0x5850b0, quest_rewards, original_quest_rewards);
@@ -1153,6 +1243,7 @@ void forge_onInit(void) {
 #undef HOOK
     ready = original_bottom_guide && original_message_lookup && original_equip_menu && original_move && original_sell && original_sort_prepare && original_sort_commit &&
         original_swap && original_sell_status && original_talisman_status && original_gear_icon &&
+        original_append_materials && original_indexed_materials &&
         original_meld_materials && original_meld_rewards && original_quest_rewards &&
         original_meld_reward_detail && original_quest_reward_detail &&
         original_gear_record_icon && original_picture_draw && original_equipped_list && original_equipped_detail &&
